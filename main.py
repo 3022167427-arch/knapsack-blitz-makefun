@@ -11,6 +11,16 @@
 # Items heavier than W and items of value 0 never change the optimum and are
 # dropped up front; among equal weights at most floor(W / w) items can ever
 # be taken, so only that many of the largest values per weight are kept.
+#
+# DP speedups: when many items share a value (value DP) or a weight
+# (capacity DP), the per-item passes collapse into one divide-and-conquer
+# pass per distinct value/weight. Taking k items of one value optimally
+# uses the k smallest weights (prefix sums, a convex cost), and taking k
+# items of one weight optimally uses the k largest values (prefix sums, a
+# concave profit); both transition matrices are totally monotone, so the
+# optimal split point is monotone in the target and divide-and-conquer
+# finds each optimum with a short scan. Rows with no reachable split use
+# the largest split point, which keeps the monotonicity bounds valid.
 
 import os
 import sys
@@ -68,20 +78,117 @@ def _cap_equal_weights(items, W):
 
 
 def _dp_capacity(items, W):
+    by_w = {}
+    for w, v in items:
+        by_w.setdefault(w, []).append(v)
+    if len(by_w) * 4 <= len(items):
+        return _dp_capacity_grouped(by_w, W)
     dp = [0] * (W + 1)
     for w, v in items:
-        add = v.__add__
-        dp[w:] = list(map(max, dp[w:], map(add, dp[: W + 1 - w])))
+        dp[w:] = [x if x >= y else y for x, y in zip(dp[w:], [a + v for a in dp[: W + 1 - w]])]
+    return dp[W]
+
+
+def _dp_capacity_grouped(by_w, W):
+    dp = [0] * (W + 1)
+    for w, vs in by_w.items():
+        vs.sort(reverse=True)
+        m = min(len(vs), W // w)
+        pref = [0] * (m + 1)
+        s = 0
+        for i in range(m):
+            s += vs[i]
+            pref[i + 1] = s
+        ndp = dp[:]
+        for r in range(w):
+            tmax = (W - r) // w
+            if tmax < 0:
+                continue
+            stack = [(0, tmax, 0, tmax)]
+            while stack:
+                tlo, thi, olo, ohi = stack.pop()
+                if tlo > thi:
+                    continue
+                tmid = (tlo + thi) // 2
+                lo = olo if olo > tmid - m else tmid - m
+                if lo < 0:
+                    lo = 0
+                hi = ohi if ohi < tmid else tmid
+                best = -1
+                bestt = hi
+                base = r
+                for tp in range(lo, hi + 1):
+                    cand = dp[base + tp * w] + pref[tmid - tp]
+                    if cand >= best:
+                        best = cand
+                        bestt = tp
+                ndp[base + tmid * w] = best
+                stack.append((tlo, tmid - 1, olo, bestt))
+                stack.append((tmid + 1, thi, bestt, ohi))
+        dp = ndp
     return dp[W]
 
 
 def _dp_value(items, W, total_v):
+    by_v = {}
+    for w, v in items:
+        by_v.setdefault(v, []).append(w)
+    if len(by_v) * 4 <= len(items):
+        return _dp_value_grouped(by_v, W, total_v)
     INF = W + 1  # any weight above W is "unreachable" for our purpose
     dp = [INF] * (total_v + 1)
     dp[0] = 0
     for w, v in items:
-        add = w.__add__
-        dp[v:] = list(map(min, dp[v:], map(add, dp[: total_v + 1 - v])))
+        dp[v:] = [x if x <= y else y for x, y in zip(dp[v:], [a + w for a in dp[: total_v + 1 - v]])]
+    ans = 0
+    for val in range(total_v, -1, -1):
+        if dp[val] <= W:
+            ans = val
+            break
+    return ans
+
+
+def _dp_value_grouped(by_v, W, total_v):
+    INF = W + 1
+    dp = [INF] * (total_v + 1)
+    dp[0] = 0
+    for v, ws in by_v.items():
+        ws.sort()
+        m = len(ws)
+        pref = [0] * (m + 1)
+        s = 0
+        for i in range(m):
+            s += ws[i]
+            pref[i + 1] = s
+        ndp = dp[:]
+        for r in range(v):
+            tmax = (total_v - r) // v
+            if tmax < 0:
+                continue
+            stack = [(0, tmax, 0, tmax)]
+            while stack:
+                tlo, thi, olo, ohi = stack.pop()
+                if tlo > thi:
+                    continue
+                tmid = (tlo + thi) // 2
+                lo = olo if olo > tmid - m else tmid - m
+                if lo < 0:
+                    lo = 0
+                hi = ohi if ohi < tmid else tmid
+                best = INF
+                bestt = hi
+                base = r
+                for tp in range(lo, hi + 1):
+                    prev = dp[base + tp * v]
+                    if prev < INF:
+                        cand = prev + pref[tmid - tp]
+                        if cand <= best:
+                            best = cand
+                            bestt = tp
+                ndp[base + tmid * v] = best if best <= W else INF
+                stack.append((tlo, tmid - 1, olo, bestt))
+                stack.append((tmid + 1, thi, bestt, ohi))
+        dp = ndp
     ans = 0
     for val in range(total_v, -1, -1):
         if dp[val] <= W:
